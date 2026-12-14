@@ -1,0 +1,46 @@
+name: UBI8 RPM signature validation
+on:
+  push:
+    branches:
+      - test/ubi8-rpm-signatures
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'AboalfazlForooghi2004/frr'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch and authenticate official public key
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y rpm rpm2cpio cpio gnupg
+          mkdir -p "$RUNNER_TEMP/rpm-signatures"
+          cd "$RUNNER_TEMP/rpm-signatures"
+          curl -fsSL --retry 3 https://rpm.frrouting.org/repo/frr-stable-repo.el8.noarch.rpm -o repo.rpm
+          rpm2cpio repo.rpm | cpio -it
+          rpm2cpio repo.rpm | cpio -id --no-absolute-filenames './etc/pki/rpm-gpg/RPM-GPG-KEY-FRR'
+          key=etc/pki/rpm-gpg/RPM-GPG-KEY-FRR
+          gpg --batch --with-colons --show-keys "$key" > keyinfo
+          awk -F: '$1=="pub"{n++;p=1;next} $1=="fpr" && p{print $10;p=0} END{if(n!=1)exit 1}' keyinfo > fingerprint
+          test "$(cat fingerprint)" = 7AB8AC624CBA356CB6216D48F66B5A9140673A87
+          mkdir rpmdb
+          rpm --dbpath "$PWD/rpmdb" --initdb
+          rpm --dbpath "$PWD/rpmdb" --import "$key"
+          base=https://rpm.frrouting.org/repo/el8/extras/x86_64
+          for pkg in libyang-3.13.6 libyang-devel-3.13.6 librtr-0.8.0 librtr-devel-0.8.0; do
+            file="$pkg-1.el8.x86_64.rpm"
+            curl -fsSL --retry 3 "$base/$file" -o "$file"
+            result=$(rpm --dbpath "$PWD/rpmdb" --checksig --verbose "$file")
+            printf '%s\n' "$result"
+            grep -Ei 'Signature, key ID 40673a87: OK' <<< "$result"
+          done
+          # Ensure the same verifier rejects a modified package.
+          cp libyang-3.13.6-1.el8.x86_64.rpm tampered.rpm
+          python3 -c 'from pathlib import Path; p=Path("tampered.rpm"); b=bytearray(p.read_bytes()); b[-1]^=1; p.write_bytes(b)'
+          if rpm --dbpath "$PWD/rpmdb" --checksig --verbose tampered.rpm; then
+            echo "ERROR: tampered RPM accepted" >&2
+            exit 1
+          fi
