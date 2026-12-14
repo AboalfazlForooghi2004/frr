@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: 1d7ef4da4021493a7327d83d2f7054efb7ec035b
+          ref: ff8c6ada5fac2c0d13926787da760d7459fdba24
           persist-credentials: false
       - name: Inspect official RPM dependencies
         run: |
