@@ -1,0 +1,30 @@
+name: UBI8 signed RPM full build
+on:
+  push:
+    branches:
+      - test/ubi8-rpm-signatures-build
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'AboalfazlForooghi2004/frr'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 7573a33249fc56f3ccc3eaa3f12175ea2691cf00
+          persist-credentials: false
+      - name: Build UBI8 with signature enforcement
+        shell: bash
+        run: |
+          set -euxo pipefail
+          rev=$(git rev-parse --short=10 HEAD)
+          pkgver=$(printf '%u\n' "0x$rev")
+          docker build --no-cache --progress=plain --build-arg UBI8_MINIMAL_VERSION=latest --build-arg PKGVER="$pkgver" --build-arg FRR_IMAGE_TAG=frr-ubi8-signed --build-arg FRR_RELEASE=validation --build-arg FRR_NAME=frr --build-arg FRR_VENDOR=frr -f docker/ubi8-minimal/Dockerfile -t frr-ubi8-signed . 2>&1 | tee "$RUNNER_TEMP/ubi8-build.log"
+          count=$(grep -Ec 'Header V4 RSA/SHA256 Signature, key ID 40673a87: OK$' "$RUNNER_TEMP/ubi8-build.log")
+          test "$count" -ge 6
+      - name: Verify installed packages and binary
+        run: |
+          set -euxo pipefail
+          docker run --rm --entrypoint /bin/sh frr-ubi8-signed -ec 'rpm -q frr libyang librtr gpg-pubkey-40673a87; test "$(rpm -q --qf "%{VERSION}" libyang)" = 3.13.6; test "$(rpm -q --qf "%{VERSION}" librtr)" = 0.8.0; /usr/lib/frr/zebra --version'
