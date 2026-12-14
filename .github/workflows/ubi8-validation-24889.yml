@@ -1,0 +1,41 @@
+name: UBI8 minimal validation (PR 24889)
+
+on:
+  push:
+    branches:
+      - test/ubi8-libyang-24889
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubi8:
+    if: github.repository == 'AboalfazlForooghi2004/frr' && github.ref == 'refs/heads/test/ubi8-libyang-24889'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 1d7ef4da4021493a7327d83d2f7054efb7ec035b
+          persist-credentials: false
+      - name: Inspect official RPM dependencies
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/ubi8-rpms"
+          base=https://rpm.frrouting.org/repo/el8/extras/x86_64
+          for pkg in libyang libyang-devel; do
+            curl -fsSL --retry 3 "$base/$pkg-3.13.6-1.el8.x86_64.rpm" -o "$RUNNER_TEMP/ubi8-rpms/$pkg.rpm"
+          done
+          docker pull registry.access.redhat.com/ubi8/ubi-minimal:latest
+          docker run --rm -v "$RUNNER_TEMP/ubi8-rpms:/rpms:ro" registry.access.redhat.com/ubi8/ubi-minimal:latest rpm -qpR /rpms/libyang.rpm /rpms/libyang-devel.rpm
+      - name: Build patched UBI8 image
+        run: |
+          set -euxo pipefail
+          rev=$(git rev-parse --short=10 HEAD)
+          pkgver=$(printf '%u\n' "0x$rev")
+          docker build --progress=plain --build-arg UBI8_MINIMAL_VERSION=latest --build-arg PKGVER="$pkgver" --build-arg FRR_IMAGE_TAG=frr-ubi8-validation --build-arg FRR_RELEASE=validation --build-arg FRR_NAME=frr --build-arg FRR_VENDOR=frr -f docker/ubi8-minimal/Dockerfile -t frr-ubi8-validation .
+      - name: Verify installed packages and zebra binary
+        run: |
+          set -euxo pipefail
+          docker run --rm --entrypoint /bin/sh frr-ubi8-validation -ec 'rpm -q frr libyang; test "$(rpm -q --qf "%{VERSION}" libyang)" = 3.13.6; /usr/lib/frr/zebra --version'
