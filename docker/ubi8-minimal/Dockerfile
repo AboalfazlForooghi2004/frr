@@ -16,8 +16,10 @@ RUN microdnf --disableplugin=subscription-manager --setopt=install_weak_deps=0 i
     automake \
     bison \
     c-ares-devel \
+    cpio \
     flex \
     git \
+    gnupg2 \
     groff \
     json-c-devel \
     libcap-devel \
@@ -42,21 +44,41 @@ RUN microdnf --disableplugin=subscription-manager --setopt=install_weak_deps=0 i
     tzdata \
     && microdnf --disableplugin=subscription-manager clean all
 
-RUN curl -fsSL -o /tmp/libyang.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/libyang-3.13.6-1.el8.x86_64.rpm \
-    && rpm -i /tmp/libyang.rpm \
-    && rm -f /tmp/libyang.rpm
+# Verify the repository signing key against the fingerprint published at
+# https://rpm.frrouting.org/ before importing it. Extract only the key from
+# the repository RPM; do not install the unverified repository package.
+RUN set -eu; \
+    tmp=$(mktemp -d); \
+    curl -fsSL https://rpm.frrouting.org/repo/frr-stable-repo.el8.noarch.rpm -o "$tmp/repo.rpm"; \
+    rpm2cpio "$tmp/repo.rpm" > "$tmp/repo.cpio"; \
+    (cd "$tmp" && cpio -id --no-absolute-filenames './etc/pki/rpm-gpg/RPM-GPG-KEY-FRR' < repo.cpio); \
+    key="$tmp/etc/pki/rpm-gpg/RPM-GPG-KEY-FRR"; \
+    mkdir -m 700 "$tmp/gnupg"; \
+    gpg --batch --homedir "$tmp/gnupg" --with-colons --show-keys "$key" > "$tmp/keyinfo"; \
+    fingerprint=$(awk -F: '$1=="pub"{n++;p=1;next} $1=="fpr" && p{print $10;p=0} END{if(n!=1)exit 1}' "$tmp/keyinfo"); \
+    test "$fingerprint" = 7AB8AC624CBA356CB6216D48F66B5A9140673A87; \
+    mkdir -p /etc/pki/rpm-gpg; \
+    cp "$key" /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR; \
+    rm -rf "$tmp"
 
-RUN curl -fsSL -o /tmp/libyang-devel.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/libyang-devel-3.13.6-1.el8.x86_64.rpm \
-    && rpm -i /tmp/libyang-devel.rpm \
-    && rm -f /tmp/libyang-devel.rpm
-
-RUN curl -fsSL -o /tmp/librtr.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/librtr-0.8.0-1.el8.x86_64.rpm \
-    && rpm -i /tmp/librtr.rpm \
-    && rm -f /tmp/librtr.rpm
-
-RUN curl -fsSL -o /tmp/librtr-devel.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/librtr-devel-0.8.0-1.el8.x86_64.rpm \
-    && rpm -i /tmp/librtr-devel.rpm \
-    && rm -f /tmp/librtr-devel.rpm
+# Use an isolated RPM database so only the pinned FRR key can authenticate
+# these packages. Require a signature as well as a successful digest check.
+RUN set -eu; \
+    export LC_ALL=C; \
+    tmp=$(mktemp -d); \
+    mkdir "$tmp/rpmdb"; \
+    rpm --dbpath "$tmp/rpmdb" --initdb; \
+    rpm --dbpath "$tmp/rpmdb" --import /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR; \
+    rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR; \
+    for pkg in libyang-3.13.6 libyang-devel-3.13.6 librtr-0.8.0 librtr-devel-0.8.0; do \
+        file="$tmp/$pkg-1.el8.x86_64.rpm"; \
+        curl -fsSL "https://rpm.frrouting.org/repo/el8/extras/x86_64/$pkg-1.el8.x86_64.rpm" -o "$file"; \
+        result=$(rpm --dbpath "$tmp/rpmdb" --checksig --verbose "$file"); \
+        printf '%s\n' "$result"; \
+        printf '%s\n' "$result" | grep -Eq '^[[:space:]]+Header V4 RSA/SHA256 Signature, key ID 40673a87: OK$'; \
+        rpm -i "$file"; \
+    done; \
+    rm -rf "$tmp"
 
 COPY . /src
 
@@ -109,13 +131,26 @@ RUN microdnf --disableplugin=subscription-manager --setopt=install_weak_deps=0 i
     systemd \
     && microdnf --disableplugin=subscription-manager clean all
 
-RUN curl -fsSL -o /tmp/libyang.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/libyang-3.13.6-1.el8.x86_64.rpm \
-    && rpm -i /tmp/libyang.rpm \
-    && rm -f /tmp/libyang.rpm
+COPY --from=ubi8-minimal-builder /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR
 
-RUN curl -fsSL -o /tmp/librtr.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/librtr-0.8.0-1.el8.x86_64.rpm \
-    && rpm -i /tmp/librtr.rpm \
-    && rm -f /tmp/librtr.rpm
+# Use an isolated RPM database so only the pinned FRR key can authenticate
+# these packages. Require a signature as well as a successful digest check.
+RUN set -eu; \
+    export LC_ALL=C; \
+    tmp=$(mktemp -d); \
+    mkdir "$tmp/rpmdb"; \
+    rpm --dbpath "$tmp/rpmdb" --initdb; \
+    rpm --dbpath "$tmp/rpmdb" --import /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR; \
+    rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR; \
+    for pkg in libyang-3.13.6 librtr-0.8.0; do \
+        file="$tmp/$pkg-1.el8.x86_64.rpm"; \
+        curl -fsSL "https://rpm.frrouting.org/repo/el8/extras/x86_64/$pkg-1.el8.x86_64.rpm" -o "$file"; \
+        result=$(rpm --dbpath "$tmp/rpmdb" --checksig --verbose "$file"); \
+        printf '%s\n' "$result"; \
+        printf '%s\n' "$result" | grep -Eq '^[[:space:]]+Header V4 RSA/SHA256 Signature, key ID 40673a87: OK$'; \
+        rpm -i "$file"; \
+    done; \
+    rm -rf "$tmp"
 
 COPY --from=ubi8-minimal-builder /rpmbuild/RPMS/ /pkgs/rpm/
 
