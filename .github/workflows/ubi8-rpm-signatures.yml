@@ -26,21 +26,29 @@ jobs:
           gpg --batch --with-colons --show-keys "$key" > keyinfo
           awk -F: '$1=="pub"{n++;p=1;next} $1=="fpr" && p{print $10;p=0} END{if(n!=1)exit 1}' keyinfo > fingerprint
           test "$(cat fingerprint)" = 7AB8AC624CBA356CB6216D48F66B5A9140673A87
-          mkdir rpmdb
-          rpm --dbpath "$PWD/rpmdb" --initdb
-          rpm --dbpath "$PWD/rpmdb" --import "$key"
+          # Use the same RPM implementation as the target UBI8 image.
+          docker pull registry.access.redhat.com/ubi8/ubi-minimal:latest
           base=https://rpm.frrouting.org/repo/el8/extras/x86_64
           for pkg in libyang-3.13.6 libyang-devel-3.13.6 librtr-0.8.0 librtr-devel-0.8.0; do
             file="$pkg-1.el8.x86_64.rpm"
             curl -fsSL --retry 3 "$base/$file" -o "$file"
-            result=$(rpm --dbpath "$PWD/rpmdb" --checksig --verbose "$file")
-            printf '%s\n' "$result"
-            grep -Ei 'Signature, key ID 40673a87: OK' <<< "$result"
           done
-          # Ensure the same verifier rejects a modified package.
           cp libyang-3.13.6-1.el8.x86_64.rpm tampered.rpm
           python3 -c 'from pathlib import Path; p=Path("tampered.rpm"); b=bytearray(p.read_bytes()); b[-1]^=1; p.write_bytes(b)'
-          if rpm --dbpath "$PWD/rpmdb" --checksig --verbose tampered.rpm; then
-            echo "ERROR: tampered RPM accepted" >&2
-            exit 1
-          fi
+          docker run --rm -v "$PWD:/rpms:ro" registry.access.redhat.com/ubi8/ubi-minimal:latest /bin/sh -ec '
+            export LC_ALL=C
+            rpm --version
+            mkdir /tmp/test-rpmdb
+            rpm --dbpath /tmp/test-rpmdb --initdb
+            rpm --dbpath /tmp/test-rpmdb --import /rpms/etc/pki/rpm-gpg/RPM-GPG-KEY-FRR
+            for pkg in /rpms/libyang-*.rpm /rpms/libyang-devel-*.rpm /rpms/librtr-*.rpm /rpms/librtr-devel-*.rpm; do
+              result=$(rpm --dbpath /tmp/test-rpmdb --checksig --verbose "$pkg")
+              printf "%s\n" "$result"
+              printf "%s\n" "$result" | grep -Ei "Signature, key ID 40673a87: OK"
+            done
+            if rpm --dbpath /tmp/test-rpmdb --checksig --verbose /rpms/tampered.rpm; then
+              echo "ERROR: tampered RPM accepted" >&2
+              exit 1
+            fi
+            echo "Tampered RPM correctly rejected"
+          '
