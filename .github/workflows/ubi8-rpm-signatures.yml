@@ -52,3 +52,24 @@ jobs:
             fi
             echo "Tampered RPM correctly rejected"
           '
+
+  build:
+    needs: verify
+    if: github.repository == 'AboalfazlForooghi2004/frr'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 7573a33249fc56f3ccc3eaa3f12175ea2691cf00
+          persist-credentials: false
+      - name: Build signature-verifying image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          rev=$(git rev-parse --short=10 HEAD)
+          docker build --progress=plain --build-arg UBI8_MINIMAL_VERSION=latest --build-arg PKGVER="$(printf '%u\n' "0x$rev")" --build-arg FRR_IMAGE_TAG=frr-ubi8-signatures --build-arg FRR_RELEASE=validation --build-arg FRR_NAME=frr --build-arg FRR_VENDOR=frr -f docker/ubi8-minimal/Dockerfile -t frr-ubi8-signatures . 2>&1 | tee build.log
+          if grep -E 'NOKEY|NOT OK' build.log; then exit 1; fi
+      - name: Smoke test
+        run: |
+          docker run --rm --entrypoint /bin/sh frr-ubi8-signatures -ec 'rpm -q frr libyang librtr; /usr/lib/frr/zebra --version'
