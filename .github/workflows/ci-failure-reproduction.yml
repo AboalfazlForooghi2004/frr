@@ -8,7 +8,11 @@ permissions:
 jobs:
   ubuntu22:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -22,7 +26,7 @@ jobs:
       - name: Run topotests in four independent groups
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y python3-xmltodict
           sudo modprobe vrf || true
@@ -30,18 +34,18 @@ jobs:
           sudo modprobe mpls-router || true
           mkdir -p "$RUNNER_TEMP/topotest-results"
           mapfile -t modules < <(find tests/topotests -type f -name 'test_*.py' | sort)
-          ((\${#modules[@]} > 0)) || { echo "No topotest modules discovered"; exit 1; }
+          ((${#modules[@]} > 0)) || { echo "No topotest modules discovered"; exit 1; }
           for group in 0 1 2 3; do
-            printf '%s\n' "\${modules[@]}" | awk -v g="$group" '((NR-1)%4)==g' > "$RUNNER_TEMP/group-$group.txt"
+            printf '%s\n' "${modules[@]}" | awk -v g="$group" '((NR-1)%4)==g' > "$RUNNER_TEMP/group-$group.txt"
           done
           overall=0
-          for group in 0 1 2 3; do
+          for group in ${{ matrix.group }}; do
             echo "=== Topotest group $group ==="
             mapfile -t chunk < "$RUNNER_TEMP/group-$group.txt"
-            ((\${#chunk[@]} > 0)) || continue
+            ((${#chunk[@]} > 0)) || continue
             args=()
-            for f in "\${chunk[@]}"; do args+=("\${f#tests/topotests/}"); done
-            docker run --rm --init --privileged -v /lib/modules:/lib/modules -v "$RUNNER_TEMP/topotest-results:/results" frr-amd64_u22 bash -c 'cd ~/frr/tests/topotests && sudo -E pytest -n2 --dist=loadfile -vv --junitxml="/results/group-'"$group"'.xml" "$@"' _ "\${args[@]}" || overall=1
+            for f in "${chunk[@]}"; do args+=("${f#tests/topotests/}"); done
+            docker run --rm --init --privileged -v /lib/modules:/lib/modules -v "$RUNNER_TEMP/topotest-results:/results" frr-amd64_u22 bash -c 'cd ~/frr/tests/topotests && sudo -E pytest -n2 --dist=loadfile -vv --junitxml="/results/group-'"$group"'.xml" "$@"' _ "${args[@]}" || overall=1
           done
           exit "$overall"
       - name: Gather results
@@ -53,7 +57,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: test-results-amd64_u22
+          name: test-results-amd64_u22-${{ matrix.group }}
           path: |
             ${{ runner.temp }}/topotest-results
           overwrite: true
@@ -64,8 +68,6 @@ jobs:
         if: ${{ always() }}
         run: |
           rm -rf /tmp/frr-amd64_u22.tar
-          docker stop frr-amd64_u22-cont || true
-          docker rm frr-amd64_u22-cont || true
 
   nhg:
     runs-on: ubuntu-latest
