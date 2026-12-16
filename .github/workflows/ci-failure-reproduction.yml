@@ -1,0 +1,181 @@
+name: Reproduce FRR CI failures
+on:
+  push:
+    branches: [test/frr-ci-reproduction]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ubuntu22:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 1bc70643e35a71c38b796c733279f332d62b102d
+          persist-credentials: false
+      - name: Build original Ubuntu 22.04 CI image
+        run: |
+          set -euxo pipefail
+          mkdir -p docker/ubuntu-ci/mib-cache
+          docker build --build-arg UBUNTU_VERSION=22.04 --build-arg FRR_SOURCE_REV=1bc70643e35a71c38b796c733279f332d62b102d -f docker/ubuntu-ci/Dockerfile -t frr-amd64_u22 .
+      - name: Run topotests
+        run: |
+          # Fail fast on command errors, undefined vars, and pipeline failures.
+          set -euo pipefail
+          uname -a
+          MODPKGVER=$(uname -r)
+          # Retry loop for apt-get update in case of transient mirror failures
+          APT_RETRIES=3
+          for i in $(seq 1 ${APT_RETRIES}); do sudo apt-get update -y && break || sleep 10; done
+          # Some kernels (azure 7.0 on 24.04 and 26.04) have no
+          # linux-modules-extra package; vrf and mpls are in linux-modules.
+          MODPKGS="linux-modules-${MODPKGVER}"
+          if apt-cache show linux-modules-extra-${MODPKGVER} >/dev/null 2>&1; then
+            MODPKGS+=" linux-modules-extra-azure linux-modules-extra-${MODPKGVER}"
+          fi
+          echo "MODPKGS: ${MODPKGS}"
+          # Retry install as well; mirrors can fail between update and install.
+          install_ok=0
+          for i in $(seq 1 ${APT_RETRIES}); do
+            sudo apt-get install -y ${MODPKGS} python3-xmltodict && install_ok=1 && break || sleep 10
+          done
+          [ "${install_ok}" -eq 1 ] || { echo "ERROR: apt-get install failed after ${APT_RETRIES} attempts" >&2; exit 1; }
+          # Github is running old kernels but installing newer packages :(
+          sudo modprobe vrf || true
+          sudo modprobe mpls-iptunnel
+          sudo modprobe mpls-router
+          # Ubuntu 26.04 loads AppArmor profiles for most FRR daemons and for
+          # tshark. They confine the same binaries inside the container too:
+          # the daemons are denied topotest paths (logs, /var/lib/frr, gcov)
+          # and dumpcap under tshark captures nothing. Unload those profiles.
+          AA_PROFILES=$(grep -lsE -d skip '^profile [^ ]* /usr/(lib/frr/|bin/tshark )' /etc/apparmor.d/* || true)
+          if [ -n "${AA_PROFILES}" ]; then sudo apparmor_parser -R ${AA_PROFILES}; fi
+
+          ADD_DOCKER_ENV=""
+          if ! grep CONFIG_IP_MROUTE_MULTIPLE_TABLES=y /boot/config*; then
+            ADD_DOCKER_ENV+="-e MROUTE_VRF_MISSING=1"
+          fi
+          echo "ADD_DOCKER_ENV: ${ADD_DOCKER_ENV}"
+
+          # Determine the pytest modules to re-run, skipping known xfails.
+          # Note that analyze.py outputs "N: Status : nodeid", where nodeid
+          # is "directory/file.py::test"; extract and sort the filenames.
+          failed_pytest_modules() {
+            ./tests/topotests/analyze.py -S fe -r "$1" \
+              | cut -f3 -d: \
+              | sort -u
+          }
+
+          if [ -f test-results-amd64_u22/topotests.xml ]; then
+            ./tests/topotests/analyze.py -r test-results-amd64_u22
+            ls -l test-results-amd64_u22/topotests.xml
+            run_tests=$(failed_pytest_modules test-results-amd64_u22)
+          else
+            echo "No test results dir"
+            run_tests=""
+          fi
+          rm -rf test-results-amd64_u22* /tmp/topotests
+
+          echo RUN_TESTS: $run_tests
+          if docker run --init -i --privileged --name frr-amd64_u22-cont ${ADD_DOCKER_ENV} -v /lib/modules:/lib/modules frr-amd64_u22 \
+            bash -c 'cd ~/frr/tests/topotests ; sudo -E pytest -n$(($(nproc) * 5 / 2)) --dist=loadfile "$@"' _ $run_tests; then
+            echo "All tests passed."
+            exit 0
+          fi
+
+          # Grab the results from the container
+          if ! ./tests/topotests/analyze.py -Ar test-results-amd64_u22 -C frr-amd64_u22-cont; then
+            if [ ! -d test-results-amd64_u22 ]; then
+              echo "ERROR: Basic failure in docker run, no test results directory available." >&2
+              exit 1;
+            fi
+            if [ ! -f test-results-amd64_u22/topotests.xml ]; then
+            # In this case we may be missing topotests.xml
+              echo "ERROR: No topotests.xml available perhaps docker run aborted?" >&2
+              exit 1;
+            fi
+            echo "WARNING: analyze.py returned error but grabbed results anyway." >&2
+          fi
+
+          # Save some information useful for debugging
+          cp /boot/config* test-results-amd64_u22/
+          sysctl -a > test-results-amd64_u22/sysctl.out 2> /dev/null
+
+          # Now get the failed tests (if any) from the archived results directory.
+          rerun_tests=$(failed_pytest_modules test-results-amd64_u22)
+          if [ -z "$rerun_tests" ]; then
+            echo "ERROR: Parallel pytest run failed but no failures found in topotests.xml." >&2
+            exit 1
+          fi
+
+          echo "ERROR: Some tests failed during parallel run, rerunning serially." >&2
+          echo RERUN_TESTS: $rerun_tests >&2
+          docker stop frr-amd64_u22-cont
+          docker rm frr-amd64_u22-cont
+
+          mv test-results-amd64_u22 test-results-amd64_u22-initial
+          if docker run --init -i --privileged --name frr-amd64_u22-cont ${ADD_DOCKER_ENV} -v /lib/modules:/lib/modules frr-amd64_u22 \
+            bash -c 'cd ~/frr/tests/topotests ; sudo -E pytest "$@"' _ $rerun_tests; then
+            echo "All rerun tests passed."
+            exit 0
+          fi
+          echo "Some rerun tests still failed."
+          exit 1
+      - name: Gather results
+        if: ${{ always() }}
+        run: |
+          if [ ! -d test-results-amd64_u22 ]; then
+            if ! ./tests/topotests/analyze.py -Ar test-results-amd64_u22 -C frr-amd64_u22-cont; then
+              echo "ERROR: gathering results produced an error, perhaps due earlier run cancellation." >&2
+            fi
+          fi
+      - name: Upload test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-amd64_u22
+          path: |
+            test-results-amd64_u22
+            test-results-amd64_u22-initial
+          overwrite: true
+          # Keep test artifacts longer to aid flaky test/debug investigations.
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Cleanup
+        if: ${{ always() }}
+        run: |
+          rm -rf test-results-amd64_u22* /tmp/frr-amd64_u22.tar
+          docker stop frr-amd64_u22-cont || true
+          docker rm frr-amd64_u22-cont || true
+
+  nhg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: db1c2cfbd65d61feecb45216aab4585a3a0804d0
+          persist-credentials: false
+      - name: Build FRR Ubuntu CI image for focused NHG test
+        run: |
+          set -euxo pipefail
+          mkdir -p docker/ubuntu-ci/mib-cache
+          docker build --build-arg UBUNTU_VERSION=22.04 --build-arg FRR_SOURCE_REV=db1c2cfbd65d61feecb45216aab4585a3a0804d0 -f docker/ubuntu-ci/Dockerfile -t frr-nhg .
+      - name: Repeat exact failing NHG test
+        run: |
+          set -euxo pipefail
+          uname -a
+          sudo modprobe vrf || true
+          mkdir -p "$RUNNER_TEMP/nhg-results"
+          rc=0
+          for i in 1 2 3; do
+            docker run --rm --init --privileged -v /lib/modules:/lib/modules -v "$RUNNER_TEMP/nhg-results:/results" frr-nhg bash -c 'cd ~/frr/tests/topotests && sudo -E pytest -vv -s --junitxml="/results/nhg-$1.xml" zebra_kernel_nhg/test_zebra_kernel_nhg.py::test_frr_owned_nhg_delete_is_recreated' _ "$i" || rc=1
+          done
+          exit "$rc"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: nhg-results
+          path: ${{ runner.temp }}/nhg-results
+          if-no-files-found: warn
