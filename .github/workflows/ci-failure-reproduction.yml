@@ -6,96 +6,48 @@ on:
 permissions:
   contents: read
 jobs:
-  ubuntu22:
+  compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        group: [0, 1, 2, 3]
+        revision: [51fbaa44833b4d923c9868374fad6d3d83e5ed9e, 1bc70643e35a71c38b796c733279f332d62b102d]
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: 1bc70643e35a71c38b796c733279f332d62b102d
+          ref: ${{ matrix.revision }}
           persist-credentials: false
-      - name: Build original Ubuntu 22.04 CI image
+      - name: Build original CI image
         run: |
           set -euxo pipefail
           mkdir -p docker/ubuntu-ci/mib-cache
-          docker build --build-arg UBUNTU_VERSION=22.04 --build-arg FRR_SOURCE_REV=1bc70643e35a71c38b796c733279f332d62b102d -f docker/ubuntu-ci/Dockerfile -t frr-amd64_u22 .
-      - name: Run topotests in four independent groups
-        shell: bash
+          docker build --build-arg UBUNTU_VERSION=22.04 --build-arg FRR_SOURCE_REV=${{ matrix.revision }} -f docker/ubuntu-ci/Dockerfile -t frr-compare .
+      - name: Compare original and relocated coverage output
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y python3-xmltodict
+          mkdir -p "$RUNNER_TEMP/compare"
           sudo modprobe vrf || true
           sudo modprobe mpls-iptunnel || true
           sudo modprobe mpls-router || true
-          mkdir -p "$RUNNER_TEMP/topotest-results"
-          mapfile -t modules < <(find tests/topotests -type f -name 'test_*.py' | sort)
-          ((${#modules[@]} > 0)) || { echo "No topotest modules discovered"; exit 1; }
-          for group in 0 1 2 3; do
-            printf '%s\n' "${modules[@]}" | awk -v g="$group" '((NR-1)%4)==g' > "$RUNNER_TEMP/group-$group.txt"
-          done
-          overall=0
-          for group in ${{ matrix.group }}; do
-            echo "=== Topotest group $group ==="
-            mapfile -t chunk < "$RUNNER_TEMP/group-$group.txt"
-            ((${#chunk[@]} > 0)) || continue
-            args=()
-            for f in "${chunk[@]}"; do args+=("${f#tests/topotests/}"); done
-            docker run --rm --init --privileged -v /lib/modules:/lib/modules -v "$RUNNER_TEMP/topotest-results:/results" frr-amd64_u22 bash -c 'cd ~/frr/tests/topotests && sudo -E pytest -n2 --dist=loadfile -vv --junitxml="/results/group-'"$group"'.xml" "$@"' _ "${args[@]}" || overall=1
-          done
-          exit "$overall"
-      - name: Gather results
-        if: ${{ always() }}
-        run: |
-          echo "Topotest result files:"
-          find "$RUNNER_TEMP/topotest-results" -maxdepth 1 -type f -print || true
-      - name: Upload test results
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-results-amd64_u22-${{ matrix.group }}
-          path: |
-            ${{ runner.temp }}/topotest-results
-          overwrite: true
-          # Keep test artifacts longer to aid flaky test/debug investigations.
-          retention-days: 14
-          if-no-files-found: warn
-      - name: Cleanup
-        if: ${{ always() }}
-        run: |
-          rm -rf /tmp/frr-amd64_u22.tar
-
-  nhg:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: db1c2cfbd65d61feecb45216aab4585a3a0804d0
-          persist-credentials: false
-      - name: Build FRR Ubuntu CI image for focused NHG test
-        run: |
-          set -euxo pipefail
-          mkdir -p docker/ubuntu-ci/mib-cache
-          docker build --build-arg UBUNTU_VERSION=22.04 --build-arg FRR_SOURCE_REV=db1c2cfbd65d61feecb45216aab4585a3a0804d0 -f docker/ubuntu-ci/Dockerfile -t frr-nhg .
-      - name: Repeat exact failing NHG test
-        run: |
-          set -euxo pipefail
-          uname -a
-          sudo modprobe vrf || true
-          mkdir -p "$RUNNER_TEMP/nhg-results"
           rc=0
-          for i in 1 2 3; do
-            docker run --rm --init --privileged -v /lib/modules:/lib/modules -v "$RUNNER_TEMP/nhg-results:/results" frr-nhg bash -c 'cd ~/frr/tests/topotests && sudo -E pytest -vv -s --junitxml="/results/nhg-$1.xml" zebra_kernel_nhg/test_zebra_kernel_nhg.py::test_frr_owned_nhg_delete_is_recreated' _ "$i" || rc=1
+          for mode in original relocated; do
+            docker run --rm --init --privileged -v /lib/modules:/lib/modules -v "$RUNNER_TEMP/compare:/results" frr-compare bash -c '
+              set -e
+              mode="$1"
+              cd ~/frr/tests/topotests
+              if [ "$mode" = relocated ]; then
+                sudo install -d -m 1777 /tmp/frr-gcov
+                export GCOV_PREFIX=/tmp/frr-gcov
+              fi
+              uname -a
+              sudo -E pytest -vv -s --junitxml="/results/$mode.xml" all_protocol_startup/test_all_protocol_startup.py ospf_netns_vrf/test_ospf_netns_vrf.py bfd_topo1/test_bfd_topo1.py zebra_rib/test_zebra_import.py
+            ' _ "$mode" 2>&1 | tee "$RUNNER_TEMP/compare/$mode.log" || rc=1
           done
           exit "$rc"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: nhg-results
-          path: ${{ runner.temp }}/nhg-results
+          name: compare-${{ matrix.revision }}
+          path: ${{ runner.temp }}/compare
           if-no-files-found: warn
