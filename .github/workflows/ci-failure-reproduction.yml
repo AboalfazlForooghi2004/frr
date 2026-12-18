@@ -23,6 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/diagnostics"
+          chmod 0777 "$RUNNER_TEMP/diagnostics"
           sudo modprobe vrf || true
           docker run --rm --init --privileged -v /lib/modules:/lib/modules -v "$RUNNER_TEMP/diagnostics:/results" frr-diagnose bash -c '
             set -eu
@@ -45,6 +46,7 @@ jobs:
               done
             done
             sudo find /tmp/frr-gcov -name "*.gcda" | head -n 10
+            unset GCOV_PREFIX
             cd ~/frr/tests/topotests
             sudo -E pytest -vv -s --junitxml=/results/baseline.xml all_protocol_startup/test_all_protocol_startup.py || true
             sudo chown -R frr:frr /home/frr/frr
