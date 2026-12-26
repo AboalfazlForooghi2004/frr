@@ -9,48 +9,134 @@ jobs:
   verify:
     if: github.repository == 'AboalfazlForooghi2004/frr'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Fetch and authenticate official public key
+      - uses: actions/checkout@v5
+        with:
+          ref: 7573a33249fc56f3ccc3eaa3f12175ea2691cf00
+          persist-credentials: false
+      - name: Prepare real signed, unsigned, foreign-signed and tampered RPMs
         shell: bash
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y rpm rpm2cpio cpio gnupg
-          mkdir -p "$RUNNER_TEMP/rpm-signatures"
-          cd "$RUNNER_TEMP/rpm-signatures"
+          work="$RUNNER_TEMP/rpm-signatures"
+          mkdir -p "$work"
+          # Extract the real pre-install verification commands from both stages.
+          python3 - "$work" <<'PY'
+          from pathlib import Path
+          import sys
+
+          dockerfile = Path("docker/ubi8-minimal/Dockerfile").read_text()
+          output = Path(sys.argv[1])
+          blocks = []
+          for block in dockerfile.split("\nRUN ")[1:]:
+              if 'result=$(rpm --dbpath "$tmp/rpmdb" --checksig --verbose "$file")' in block:
+                  blocks.append(block)
+          if len(blocks) != 2:
+              raise SystemExit("Expected exactly two signature verification RUN blocks")
+          for stage, block in zip(("builder", "runtime"), blocks):
+              prefix, loop = block.split("    for pkg in ", 1)
+              if not prefix.startswith("set -eu;"):
+                  raise SystemExit("Expected strict shell execution")
+              _, gate = loop.split("        result=", 1)
+              gate, _ = gate.split('        rpm -i "$file";', 1)
+              commands = ("result=" + gate).replace("\\\n", "\n").strip()
+              if len(commands.splitlines()) != 3 or "grep -Eq" not in commands:
+                  raise SystemExit("Unexpected verification gate")
+              script = prefix.replace("\\\n", "\n")
+              script += "trap 'rm -rf \"$tmp\"' EXIT\nfile=\"$1\"\n" + commands + "\n"
+              (output / (stage + "-gate.sh")).write_text(script)
+              print(stage + " verification gate:\n" + script)
+          PY
+          cd "$work"
+          bash -n builder-gate.sh
+          bash -n runtime-gate.sh
           curl -fsSL --retry 3 https://rpm.frrouting.org/repo/frr-stable-repo.el8.noarch.rpm -o repo.rpm
-          rpm2cpio repo.rpm | cpio -it
-          rpm2cpio repo.rpm | cpio -id --no-absolute-filenames './etc/pki/rpm-gpg/RPM-GPG-KEY-FRR'
+          rpm2cpio repo.rpm > repo.cpio
+          cpio -id --no-absolute-filenames './etc/pki/rpm-gpg/RPM-GPG-KEY-FRR' < repo.cpio
           key=etc/pki/rpm-gpg/RPM-GPG-KEY-FRR
           gpg --batch --with-colons --show-keys "$key" > keyinfo
           awk -F: '$1=="pub"{n++;p=1;next} $1=="fpr" && p{print $10;p=0} END{if(n!=1)exit 1}' keyinfo > fingerprint
           test "$(cat fingerprint)" = 7AB8AC624CBA356CB6216D48F66B5A9140673A87
-          # Use the same RPM implementation as the target UBI8 image.
-          docker pull registry.access.redhat.com/ubi8/ubi-minimal:latest
           base=https://rpm.frrouting.org/repo/el8/extras/x86_64
           for pkg in libyang-3.13.6 libyang-devel-3.13.6 librtr-0.8.0 librtr-devel-0.8.0; do
             file="$pkg-1.el8.x86_64.rpm"
             curl -fsSL --retry 3 "$base/$file" -o "$file"
           done
+          cp libyang-3.13.6-1.el8.x86_64.rpm unsigned.rpm
+          rpmsign --delsign unsigned.rpm
+          cp unsigned.rpm wrong-key.rpm
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME"' EXIT
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'CI foreign RPM signer <ci@example.invalid>' rsa2048 sign 0
+          wrong_fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr" && !seen++{print $10}')
+          test -n "$wrong_fpr"
+          case "$wrong_fpr" in *40673A87) echo "Unexpected key ID collision"; exit 1;; esac
+          gpg --batch --armor --export "$wrong_fpr" > wrong-key.asc
+          rpmsign --define "_gpg_name $wrong_fpr" --define "_gpg_path $GNUPGHOME" --define "__gpg /usr/bin/gpg" --define "_gpg_digest_algo sha256" --addsign wrong-key.rpm
           cp libyang-3.13.6-1.el8.x86_64.rpm tampered.rpm
           python3 -c 'from pathlib import Path; p=Path("tampered.rpm"); b=bytearray(p.read_bytes()); b[-1]^=1; p.write_bytes(b)'
-          docker run --rm -v "$PWD:/rpms:ro" registry.access.redhat.com/ubi8/ubi-minimal:latest /bin/sh -ec '
+      - name: Exercise actual builder and runtime gates under UBI8
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rpm-signatures"
+          docker pull registry.access.redhat.com/ubi8/ubi-minimal:latest
+          docker run --rm -v "$work:/rpms:ro" registry.access.redhat.com/ubi8/ubi-minimal:latest /bin/sh -ec '
             export LC_ALL=C
             rpm --version
-            mkdir /tmp/test-rpmdb
-            rpm --dbpath /tmp/test-rpmdb --initdb
-            rpm --dbpath /tmp/test-rpmdb --import /rpms/etc/pki/rpm-gpg/RPM-GPG-KEY-FRR
-            for pkg in /rpms/libyang-*.rpm /rpms/libyang-devel-*.rpm /rpms/librtr-*.rpm /rpms/librtr-devel-*.rpm; do
-              result=$(rpm --dbpath /tmp/test-rpmdb --checksig --verbose "$pkg")
-              printf "%s\n" "$result"
-              printf "%s\n" "$result" | grep -Ei "Signature, key ID 40673a87: OK"
-            done
-            if rpm --dbpath /tmp/test-rpmdb --checksig --verbose /rpms/tampered.rpm; then
-              echo "ERROR: tampered RPM accepted" >&2
+            mkdir -p /etc/pki/rpm-gpg
+            cp /rpms/etc/pki/rpm-gpg/RPM-GPG-KEY-FRR /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR
+            # Prove the negative fixtures are well-formed before testing rejection.
+            unsigned=$(rpm --checksig --verbose /rpms/unsigned.rpm)
+            printf "%s\n" "$unsigned"
+            if printf "%s\n" "$unsigned" | grep -Ei "Signature, key ID"; then
+              echo "ERROR: unsigned fixture still has a signature" >&2
               exit 1
             fi
-            echo "Tampered RPM correctly rejected"
+            echo "PASS: unsigned fixture has valid digests and no signature"
+            rpm --import /rpms/wrong-key.asc
+            foreign=$(rpm --checksig --verbose /rpms/wrong-key.rpm)
+            printf "%s\n" "$foreign"
+            printf "%s\n" "$foreign" | grep -Ei "Signature, key ID [0-9a-f]+: OK"
+            echo "PASS: foreign signature is valid in system RPM database"
+            mkdir /tmp/frr-only
+            rpm --dbpath /tmp/frr-only --initdb
+            rpm --dbpath /tmp/frr-only --import /etc/pki/rpm-gpg/RPM-GPG-KEY-FRR
+            if rpm --dbpath /tmp/frr-only --checksig --verbose /rpms/wrong-key.rpm > /tmp/foreign-check 2>&1; then
+              cat /tmp/foreign-check
+              echo "ERROR: foreign signature accepted by isolated RPM database" >&2
+              exit 1
+            fi
+            cat /tmp/foreign-check
+            grep -q NOKEY /tmp/foreign-check
+            echo "PASS: foreign key absent from isolated FRR RPM database"
+
+            reject() {
+              stage=$1
+              file=$2
+              # Separate shell preserves the Dockerfile set -eu behavior.
+              if /bin/sh "/rpms/$stage-gate.sh" "/rpms/$file"; then
+                echo "ERROR: $stage accepted $file" >&2
+                exit 1
+              else
+                rc=$?
+                test "$rc" -eq 1
+              fi
+              echo "PASS: $stage rejected $file (exit=$rc)"
+            }
+            for stage in builder runtime; do
+              for pkg in libyang-3.13.6 libyang-devel-3.13.6 librtr-0.8.0 librtr-devel-0.8.0; do
+                /bin/sh "/rpms/$stage-gate.sh" "/rpms/$pkg-1.el8.x86_64.rpm"
+                echo "PASS: $stage accepted official $pkg"
+              done
+              reject "$stage" unsigned.rpm
+              reject "$stage" wrong-key.rpm
+              reject "$stage" tampered.rpm
+            done
           '
 
   build:
